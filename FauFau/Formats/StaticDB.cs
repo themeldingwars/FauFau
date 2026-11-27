@@ -552,33 +552,46 @@ namespace FauFau.Formats
             for (int tn = 0; tn < Tables.Count; tn++)
             {
                 Table table = Tables[tn];
+                List<int> dataColumns = new List<int>();
                 for (int fn = 0; fn < table.Columns.Count; fn++)
                 {
-                    Column field = table.Columns[fn];
-                    if (IsDataType(field.Type)) {
-                        for (int rn = 0; rn < table.Rows.Count; rn++)
+                    if (IsDataType(table.Columns[fn].Type))
+                        dataColumns.Add(fn);
+                }
+
+                if (dataColumns.Count == 0)
+                    continue;
+
+                for (int rn = 0; rn < table.Rows.Count; rn++)
+                {
+                    Row row = table[rn];
+                    foreach (int fn in dataColumns)
+                    {
+                        object obj = row[fn];
+                        if (obj == null)
+                            continue;
+
+                        byte[] dat = DBTypeToBytes(table.Columns[fn].Type, obj);
+                        if (dat == null)
+                            continue;
+
+                        if (dat.Length == 0)
+                            dat = new byte[] { 0 };
+
+                        if (!uniqueDataObjectKeys.TryGetValue(dat, out uint key))
                         {
-                            Row row = table[rn];
-                            object obj = row[fn];
-                            if (obj != null)
+                            key = GenerateDataEntryKey((uint)data_bs.ByteOffset, (uint)dat.Length);
+                            if ((key & 1) > 0)
                             {
-                                byte[] dat = DBTypeToBytes(field.Type, obj);
-                                if (dat != null && dat.Length != 0) {
-                                    if (!uniqueDataObjectKeys.TryGetValue(dat, out uint key)) {
-                                        key = GenerateDataEntryKey((uint)data_bs.ByteOffset, (uint)dat.Length);
-                                        if ((key & 1) > 0) {
-                                            data_bs.Write.UShort((ushort)dat.Length);
-                                        }
-                                        byte[] twisted = Flags.HasFlag(HeaderFlags.Client) ? TwistDataEntry(key, (byte[])dat.Clone()) : dat;
-                                        data_bs.Write.ByteArray(twisted);
-
-                                        uniqueDataObjectKeys.Add(dat, key);
-                                    }
-
-                                    dataKeys[(tn, rn, fn)] = key;
-                                }
+                                data_bs.Write.UShort((ushort)dat.Length);
                             }
+                            byte[] twisted = Flags.HasFlag(HeaderFlags.Client) ? TwistDataEntry(key, (byte[])dat.Clone()) : dat;
+                            data_bs.Write.ByteArray(twisted);
+
+                            uniqueDataObjectKeys.Add(dat, key);
                         }
+
+                        dataKeys[(tn, rn, fn)] = key;
                     }
                 }
             }
@@ -597,7 +610,12 @@ namespace FauFau.Formats
 
                 List<Row> Rows = Tables[i].Rows;
 
-                rowInfo.rowOffset = (uint) rows_bs.ByteOffset; // Set offset relative to written data, later amend with the external offset.
+                uint tableStart = ((uint) memory_rows.Length + 127) & ~127u;
+                if (tableStart > memory_rows.Length) {
+                    rows_bs.ByteOffset = memory_rows.Length;
+                    rows_bs.Write.ByteArray(new byte[tableStart - memory_rows.Length]);
+                }
+                rowInfo.rowOffset = tableStart;
 
                 for (int y = 0; y < rowInfo.rowCount; y++)
                 {
@@ -634,15 +652,10 @@ namespace FauFau.Formats
                     }
                 }
 
-                if (rowInfo.rowCount > 0) {
-                    // Calc table length and add offset for alignment, the last row is shorter
-                    uint tableLen = (uint)rows_bs.ByteOffset - rowInfo.rowOffset;
-                    uint desiredLen = (tableLen + 127) & ~127u;
-                    uint requiredPadding = desiredLen - tableLen;
-                    uint correctNewOffset = rowInfo.rowOffset + desiredLen;
-                    if (correctNewOffset != rows_bs.ByteOffset) {
-                        rows_bs.Write.ByteArray(new byte[correctNewOffset - rows_bs.ByteOffset]);
-                    }
+                uint tableEnd = rowInfo.rowOffset + rowInfo.rowCount * tableInfo.numBytes;
+                if (memory_rows.Length < tableEnd) {
+                    rows_bs.ByteOffset = memory_rows.Length;
+                    rows_bs.Write.ByteArray(new byte[tableEnd - memory_rows.Length]);
                 }
             }
 
@@ -670,20 +683,18 @@ namespace FauFau.Formats
 
             // Write row info
             uint tableAndFieldInfoLength = (uint) info_bs.ByteOffset;
-            uint rowInfoSectionLength = (uint) (Tables.Count * 8) + 37; // Size of RowInfo + last stuff
-            uint rowsSectionOffset = tableAndFieldInfoLength + rowInfoSectionLength;
+            uint metadataLength = tableAndFieldInfoLength + (uint) (Tables.Count * 8) + 4;
+            uint rowsSectionOffset = (metadataLength + 127) & ~127u;
             for (ushort i = 0; i < Tables.Count; i++)
             {
                 rowInfos[i].rowOffset += rowsSectionOffset;
                 info_bs.Write.Type<RowInfo>(rowInfos[i]);
             }
 
-            // Write data info
-            // What, this wasnt parsed in the read?
-            // Gotta add it tho D:
-            int dataSectionOffset = (int) (memory_info.Length + memory_rows.Length) + 37;
+            // Pool offset, then zeros up to the first table
+            int dataSectionOffset = (int) (rowsSectionOffset + memory_rows.Length);
             info_bs.Write.Int(dataSectionOffset);
-            info_bs.Write.ByteArray(new byte[33]); // padding?
+            info_bs.Write.ByteArray(new byte[rowsSectionOffset - metadataLength]);
 
             // === Inflated ===
             // Put together the data that should be compressed
@@ -699,6 +710,9 @@ namespace FauFau.Formats
             deflated_bs.Write.ByteArray(new byte[] {0x78, 0x01}); // deflate header
             inflated_bs.ByteOffset = 0;
             Compression.Deflate(inflated_bs, deflated_bs, SharpCompress.Compressors.Deflate.CompressionLevel.BestSpeed);
+            byte[] adler = new byte[4];
+            BinaryPrimitives.WriteUInt32BigEndian(adler, Adler32(memory_inflated.GetBuffer().AsSpan(0, (int)memory_inflated.Length)));
+            deflated_bs.Write.ByteArray(adler);
             uint payloadSize = (uint) deflated_bs.ByteOffset;
 
             // === Header Info Prep ===
@@ -913,38 +927,36 @@ namespace FauFau.Formats
         }
 
 
+        private static uint Adler32(ReadOnlySpan<byte> data)
+        {
+            const uint Mod = 65521;
+            uint a = 1, b = 0;
+            while (data.Length > 0)
+            {
+                int n = System.Math.Min(data.Length, 5552);
+                foreach (byte x in data.Slice(0, n))
+                {
+                    a += x;
+                    b += a;
+                }
+                a %= Mod;
+                b %= Mod;
+                data = data.Slice(n);
+            }
+            return (b << 16) | a;
+        }
+
         private uint GenerateDataEntryKey(uint offset, uint dataLength) {
-            uint key = 0;
+            if (dataLength <= 0xFF && offset <= 0x7FFFFF)
+                return (dataLength << 24) | (offset << 1);
 
-            // What if we just always?
-            // Write length to the beginning of data and use 31 bits for offset.
-            uint pos = offset;
-            key = pos << 1;
-            key = key | 1;
-            return key;
+            if (dataLength > ushort.MaxValue)
+                throw new NotSupportedException($"Pool entries are at most {ushort.MaxValue} bytes, this one is {dataLength}");
 
-            // FIXME: Supposed to have two different variants but it didn't work properly.
-            // The key generation itself seems okay with original offsets. (sample-size: 3 entries)
-            /*
-            // Can we use 7 bits for the length and 24 for the offset?
-            if (dataLength <= 0x7F && offset <= 0xFFFFFF) {
+            if (offset > 0x7FFFFFFF)
+                throw new NotSupportedException("The pool is larger than 2 GB");
 
-                //length = BitConverter.GetBytes(key)[3];
-                //address = 0x7FFFFF & address;
-
-                // Yes
-                byte len = (byte)dataLength;
-                key = (uint) len << 24;
-                key = key | (offset << 1);
-            }
-            else {
-                // No, write length to the beginning of data and use 31 bits for offset.
-                uint pos = offset; // & 0x7FFFFFFF;
-                key = pos << 1;
-                key = key | 1;
-            }
-            return key;
-            */
+            return (offset << 1) | 1;
         }
 
         private byte[] TwistDataEntry(uint key, byte[] data) {
